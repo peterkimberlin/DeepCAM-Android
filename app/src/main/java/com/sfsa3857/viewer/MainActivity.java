@@ -2,728 +2,681 @@ package com.sfsa3857.viewer;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
-import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.Uri;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.provider.Settings;
-import android.text.method.ScrollingMovementMethod;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.util.TypedValue;
 import android.view.Gravity;
-import android.widget.Button;
-import android.widget.EditText;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/**
- * DeepCAM TM / WiFi Look UDP MJPEG viewer.
- *
- * Protocol (discovered via packet capture):
- *   Camera IP : 192.168.10.123
- *   Video     : UDP 8030  (camera → phone, JPEG frames)
- *   Control   : UDP 50000 (phone → camera, start/heartbeat)
- */
 public class MainActivity extends Activity {
-    private static final int REQ_PERM = 10;
 
-    // Camera defaults
-    private static final String DEFAULT_CAM_IP = "192.168.10.123";
-    private static final int VIDEO_PORT = 8030;
+    private static final String CAM_IP = "192.168.10.123";
     private static final int CONTROL_PORT = 50000;
+    private static final int VIDEO_PORT = 8030;
 
-    private final ExecutorService io = Executors.newFixedThreadPool(4);
+    private final ExecutorService io = Executors.newFixedThreadPool(3);
+    private final Handler handler = new Handler(Looper.getMainLooper());
 
-    private ImageView imageView;
-    private TextView logView;
-    private TextView fpsView;
-    private EditText ipEdit;
+    // UI
+    private ImageView viewfinder;
+    private TextView statusText;
+    private TextView fpsText;
+    private View captureBtn;
+    private View recordBtn;
+    private View recordDot;
+    private TextView recordTimer;
 
+    // State
     private volatile boolean running = false;
+    private volatile boolean recording = false;
     private volatile Network wifiNetwork = null;
-    private volatile DatagramSocket videoSocket = null;
     private volatile DatagramSocket controlSocket = null;
-
-    // Stats
+    private volatile byte[] latestFrame = null;
     private final AtomicInteger frameCount = new AtomicInteger(0);
     private volatile long firstFrameTime = 0;
+    private volatile long recordStartTime = 0;
+    private volatile int recordedFrames = 0;
+    private File recordDir = null;
+    private int cmdId = 0x04D3;
+
+    // Auto-connect
+    private final Runnable autoConnectCheck = new Runnable() {
+        @Override public void run() {
+            if (!running) tryAutoConnect();
+            handler.postDelayed(this, 3000);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        buildUi();
-        requestNeededPermissions();
-        bindToWifiNetwork();
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        hideSystemUI();
+        buildCameraUI();
+        requestPerms();
+        bindWifi();
+        handler.postDelayed(autoConnectCheck, 1500);
     }
 
-    // ── UI ───────────────────────────────────────────────────────────────
+    // ── Immersive fullscreen ──
 
-    private void buildUi() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(24, 24, 24, 24);
-        root.setBackgroundColor(0xFF1A1A1A);
+    private void hideSystemUI() {
+        getWindow().getDecorView().setSystemUiVisibility(
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            | View.SYSTEM_UI_FLAG_FULLSCREEN
+            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+    }
 
-        // Title
-        TextView title = new TextView(this);
-        title.setText("DeepCAM TM Viewer");
-        title.setTextSize(18);
-        title.setTextColor(0xFFFFFFFF);
-        title.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.addView(title, lp(-1, -2));
+    @Override public void onWindowFocusChanged(boolean f) {
+        super.onWindowFocusChanged(f);
+        if (f) hideSystemUI();
+    }
 
-        // FPS counter
-        fpsView = new TextView(this);
-        fpsView.setText("Frames: 0 | FPS: --");
-        fpsView.setTextSize(13);
-        fpsView.setTextColor(0xFF00FF88);
-        fpsView.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.addView(fpsView, lp(-1, -2));
+    // ── Camera-style UI ──
 
-        // Wi-Fi settings
-        Button wifiBtn = styledBtn("📶 Open Wi-Fi Settings");
-        wifiBtn.setOnClickListener(v -> openWifiSettings());
-        root.addView(wifiBtn, lp(-1, -2));
+    private void buildCameraUI() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
 
-        // IP field
-        ipEdit = new EditText(this);
-        ipEdit.setHint("Camera IP");
-        ipEdit.setSingleLine(true);
-        ipEdit.setText(DEFAULT_CAM_IP);
-        ipEdit.setTextColor(0xFFFFFFFF);
-        ipEdit.setHintTextColor(0xFF888888);
-        ipEdit.setBackgroundColor(0xFF333333);
-        ipEdit.setPadding(16, 12, 16, 12);
-        root.addView(ipEdit, lp(-1, -2));
+        // Viewfinder — CENTER_CROP fills screen without distortion
+        viewfinder = new ImageView(this);
+        viewfinder.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        viewfinder.setBackgroundColor(Color.BLACK);
+        root.addView(viewfinder, new FrameLayout.LayoutParams(-1, -1));
 
-        // Main buttons
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
+        // Top bar (semi-transparent)
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(16), dp(8), dp(16), dp(8));
+        topBar.setBackgroundColor(0x88000000);
 
-        Button startBtn = styledBtn("▶ Start\nStream");
-        startBtn.setOnClickListener(v -> startUdpStream());
-        row1.addView(startBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        // DeepCAM logo
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(getResources().getIdentifier("logo_deepcam", "drawable", getPackageName()));
+        logo.setAdjustViewBounds(true);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(120), dp(36));
+        logoLp.setMarginEnd(dp(8));
+        topBar.addView(logo, logoLp);
 
-        Button stopBtn = styledBtn("⏹ Stop");
-        stopBtn.setOnClickListener(v -> stopAll());
-        row1.addView(stopBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        statusText = new TextView(this);
+        statusText.setText("⏳ Connecting...");
+        statusText.setTextColor(0xFFFFCC00);
+        statusText.setTextSize(11);
+        topBar.addView(statusText, new LinearLayout.LayoutParams(0, -2, 1));
 
-        Button rawBtn = styledBtn("🔍 Raw\nDump");
-        rawBtn.setOnClickListener(v -> rawUdpDump());
-        row1.addView(rawBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        fpsText = new TextView(this);
+        fpsText.setText("");
+        fpsText.setTextColor(0xCCFFFFFF);
+        fpsText.setTextSize(11);
+        fpsText.setGravity(Gravity.END);
+        topBar.addView(fpsText, new LinearLayout.LayoutParams(-2, -2));
 
-        root.addView(row1, lp(-1, -2));
+        FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+        root.addView(topBar, topLp);
 
-        // Image view
-        imageView = new ImageView(this);
-        imageView.setAdjustViewBounds(true);
-        imageView.setBackgroundColor(0xFF000000);
-        imageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        root.addView(imageView, new LinearLayout.LayoutParams(-1, 0, 1));
+        // Bottom bar
+        LinearLayout bottomBar = new LinearLayout(this);
+        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
+        bottomBar.setGravity(Gravity.CENTER_VERTICAL | Gravity.CENTER_HORIZONTAL);
+        bottomBar.setPadding(dp(24), dp(16), dp(24), dp(32));
+        bottomBar.setBackgroundColor(0x88000000);
 
-        // Log
-        logView = new TextView(this);
-        logView.setTextSize(10);
-        logView.setTextColor(0xFFCCCCCC);
-        logView.setMovementMethod(new ScrollingMovementMethod());
+        // Gallery button (left) - opens device gallery
+        View galleryBtn = makeCircleButton(dp(48), 0xFF333333);
+        galleryBtn.setOnClickListener(v -> {
+            try {
+                Intent gallery = new Intent(Intent.ACTION_VIEW);
+                gallery.setType("image/*");
+                gallery.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(gallery);
+            } catch (Exception e) {
+                try {
+                    Intent pick = new Intent(Intent.ACTION_PICK,
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+                    startActivity(pick);
+                } catch (Exception e2) {
+                    toast("No gallery app found");
+                }
+            }
+        });
+        bottomBar.addView(galleryBtn, circleLP(dp(48)));
 
-        ScrollView scroller = new ScrollView(this);
-        scroller.addView(logView);
-        root.addView(scroller, new LinearLayout.LayoutParams(-1, 280));
+        // Spacer
+        View sp1 = new View(this);
+        bottomBar.addView(sp1, new LinearLayout.LayoutParams(0, 1, 1));
+
+        // Capture button (center, large white ring)
+        FrameLayout captureWrap = new FrameLayout(this);
+        View outerRing = makeCircleButton(dp(72), Color.TRANSPARENT);
+        GradientDrawable ringBg = new GradientDrawable();
+        ringBg.setShape(GradientDrawable.OVAL);
+        ringBg.setStroke(dp(4), Color.WHITE);
+        outerRing.setBackground(ringBg);
+        captureWrap.addView(outerRing, new FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER));
+
+        captureBtn = makeCircleButton(dp(60), Color.WHITE);
+        captureBtn.setOnClickListener(v -> capturePhoto());
+        captureWrap.addView(captureBtn, new FrameLayout.LayoutParams(dp(60), dp(60), Gravity.CENTER));
+        bottomBar.addView(captureWrap, circleLP(dp(72)));
+
+        // Spacer
+        View sp2 = new View(this);
+        bottomBar.addView(sp2, new LinearLayout.LayoutParams(0, 1, 1));
+
+        // Record button (right, red dot)
+        FrameLayout recWrap = new FrameLayout(this);
+        recordBtn = makeCircleButton(dp(48), 0xFF333333);
+        recWrap.addView(recordBtn, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER));
+
+        recordDot = makeCircleButton(dp(20), 0xFFFF3333);
+        recWrap.addView(recordDot, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        recordBtn.setOnClickListener(v -> toggleRecording());
+        recordDot.setOnClickListener(v -> toggleRecording());
+
+        bottomBar.addView(recWrap, circleLP(dp(48)));
+
+        FrameLayout.LayoutParams botLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        root.addView(bottomBar, botLp);
+
+        // Record timer overlay
+        recordTimer = new TextView(this);
+        recordTimer.setText("● REC 00:00");
+        recordTimer.setTextColor(0xFFFF3333);
+        recordTimer.setTextSize(14);
+        recordTimer.setBackgroundColor(0x66000000);
+        recordTimer.setPadding(dp(12), dp(4), dp(12), dp(4));
+        recordTimer.setVisibility(View.GONE);
+        FrameLayout.LayoutParams recTimerLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        recTimerLp.topMargin = dp(56);
+        root.addView(recordTimer, recTimerLp);
 
         setContentView(root);
     }
 
-    private Button styledBtn(String text) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setTextSize(12);
-        b.setTextColor(0xFFFFFFFF);
-        b.setBackgroundColor(0xFF444444);
-        return b;
+    private View makeCircleButton(int sizePx, int color) {
+        View v = new View(this);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(color);
+        v.setBackground(bg);
+        return v;
     }
 
-    private LinearLayout.LayoutParams lp(int w, int h) {
-        return new LinearLayout.LayoutParams(w, h);
+    private LinearLayout.LayoutParams circleLP(int size) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(size, size);
+        lp.gravity = Gravity.CENTER_VERTICAL;
+        return lp;
     }
 
-    // ── Permissions & Wi-Fi ─────────────────────────────────────────────
+    private int dp(int dp) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, getResources().getDisplayMetrics());
+    }
 
-    private void requestNeededPermissions() {
-        List<String> perms = new ArrayList<>();
+    // ── Permissions ──
+
+    private void requestPerms() {
+        List<String> p = new ArrayList<>();
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED)
-            perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
-        if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED)
-            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES);
-        if (!perms.isEmpty())
-            requestPermissions(perms.toArray(new String[0]), REQ_PERM);
+            p.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED)
+            p.add(Manifest.permission.NEARBY_WIFI_DEVICES);
+        if (Build.VERSION.SDK_INT <= 28 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)
+            p.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+        if (!p.isEmpty()) requestPermissions(p.toArray(new String[0]), 10);
     }
 
-    private void openWifiSettings() {
-        try { startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)); }
-        catch (Exception e) { startActivity(new Intent(Settings.ACTION_SETTINGS)); }
-    }
+    // ── WiFi binding ──
 
-    private void bindToWifiNetwork() {
+    private void bindWifi() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-
-            // Request WiFi WITHOUT requiring internet - prevents Android from
-            // dropping the camera WiFi connection due to "no internet"
             NetworkRequest req = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .build();
-
             cm.requestNetwork(req, new ConnectivityManager.NetworkCallback() {
-                @Override public void onAvailable(Network network) {
-                    wifiNetwork = network;
-                    try {
-                        cm.bindProcessToNetwork(network);
-                    } catch (Exception ignored) {}
-                    log("✓ Bound to Wi-Fi (locked)");
+                @Override public void onAvailable(Network net) {
+                    wifiNetwork = net;
+                    try { cm.bindProcessToNetwork(net); } catch (Exception ignored) {}
+                    // Auto-connect as soon as WiFi is available
+                    handler.postDelayed(() -> tryAutoConnect(), 500);
                 }
-                @Override public void onLost(Network network) {
-                    if (network.equals(wifiNetwork)) {
+                @Override public void onLost(Network net) {
+                    if (net.equals(wifiNetwork)) {
                         wifiNetwork = null;
-                        log("✗ Wi-Fi lost");
-                        // Try to re-bind
                         try { cm.bindProcessToNetwork(null); } catch (Exception ignored) {}
+                        handler.post(() -> {
+                            setStatus("⚠ WiFi lost", 0xFFFF6600);
+                            stopStream();
+                        });
                     }
                 }
             });
         } catch (Exception e) {
-            // Fallback: use registerNetworkCallback if requestNetwork fails
-            log("⚠ requestNetwork failed, using fallback: " + e.getMessage());
+            // Fallback
             try {
                 ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
                 NetworkRequest req = new NetworkRequest.Builder()
                         .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build();
                 cm.registerNetworkCallback(req, new ConnectivityManager.NetworkCallback() {
-                    @Override public void onAvailable(Network network) {
-                        wifiNetwork = network;
-                        try { cm.bindProcessToNetwork(network); } catch (Exception ignored) {}
-                        log("✓ Bound to Wi-Fi (fallback)");
+                    @Override public void onAvailable(Network net) {
+                        wifiNetwork = net;
+                        try { cm.bindProcessToNetwork(net); } catch (Exception ignored) {}
                     }
-                    @Override public void onLost(Network network) {
-                        if (network.equals(wifiNetwork)) { wifiNetwork = null; log("✗ Wi-Fi lost"); }
+                    @Override public void onLost(Network net) {
+                        if (net.equals(wifiNetwork)) wifiNetwork = null;
                     }
                 });
-            } catch (Exception e2) {
-                log("⚠ Wi-Fi binding failed completely");
-            }
+            } catch (Exception ignored) {}
         }
     }
 
-    /** Bind a socket to the Wi-Fi network so Android doesn't route it via mobile data. */
-    private void bindSocketToWifi(DatagramSocket sock) {
-        Network net = wifiNetwork;
-        if (net != null) {
+    // ── Auto-connect ──
+
+    private void tryAutoConnect() {
+        if (running) return;
+        setStatus("⏳ Searching camera...", 0xFFFFCC00);
+
+        // Quick check: is WiFi SSID "WiFiLook*"?
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            WifiInfo info = wm.getConnectionInfo();
+            if (info != null) {
+                String ssid = info.getSSID();
+                if (ssid != null) {
+                    ssid = ssid.replace("\"", "");
+                    if (ssid.startsWith("WiFiLook")) {
+                        setStatus("📶 " + ssid, 0xFF00CC66);
+                        startStream();
+                        return;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+
+        // Fallback: UDP probe
+        io.execute(() -> {
             try {
-                net.bindSocket(sock);
-                log("✓ Socket bound to Wi-Fi network");
+                DatagramSocket probe = new DatagramSocket();
+                probe.setSoTimeout(1500);
+                Network net = wifiNetwork;
+                if (net != null) net.bindSocket(probe);
+
+                byte[] cmd = new byte[14];
+                System.arraycopy("SETCMD".getBytes(), 0, cmd, 0, 6);
+                cmd[6] = (byte)0x01; cmd[7] = 0x00;
+                cmd[10] = 0x09;
+                InetAddress cam = InetAddress.getByName(CAM_IP);
+                probe.send(new DatagramPacket(cmd, cmd.length, cam, CONTROL_PORT));
+
+                byte[] buf = new byte[256];
+                DatagramPacket resp = new DatagramPacket(buf, buf.length);
+                probe.receive(resp);
+                probe.close();
+
+                handler.post(() -> {
+                    setStatus("📶 Camera found", 0xFF00CC66);
+                    startStream();
+                });
             } catch (Exception e) {
-                log("⚠ Could not bind socket to Wi-Fi: " + e.getMessage());
+                handler.post(() -> setStatus("⏳ No camera — retrying...", 0xFFFFCC00));
             }
-        } else {
-            log("⚠ No Wi-Fi network available, using default route");
-        }
+        });
     }
 
-    // ── Stop ────────────────────────────────────────────────────────────
+    // ── Stream control ──
 
-    private void stopAll() {
-        running = false;
-        DatagramSocket vs = videoSocket;
-        DatagramSocket cs = controlSocket;
-        videoSocket = null;
-        controlSocket = null;
-        closeSocket(vs);
-        closeSocket(cs);
-        log("⏹ Stopped.");
-    }
-
-    private void closeSocket(DatagramSocket s) {
-        try { if (s != null && !s.isClosed()) s.close(); } catch (Exception ignored) {}
-    }
-
-    // ── UDP Stream ──────────────────────────────────────────────────────
-
-    private void startUdpStream() {
-        stopAll();
+    private void startStream() {
+        if (running) return;
         running = true;
         frameCount.set(0);
         firstFrameTime = 0;
-
-        final String camIp = ipEdit.getText().toString().trim();
-        log("── Starting UDP stream ──");
-        log("Camera: " + camIp);
-        log("Control/Video: UDP " + CONTROL_PORT + " | Fallback: UDP " + VIDEO_PORT);
-
-        // Thread 1: Send commands + receive video on control port (primary)
-        io.execute(() -> controlVideoLoop(camIp));
-
-        // Thread 2: Also listen on port 8030 as fallback
-        io.execute(() -> receiveVideoLoop());
+        setStatus("● Live", 0xFF00FF66);
+        io.execute(this::streamLoop);
     }
 
-    /**
-     * CORRECT protocol from PCAP analysis of original WiFi Look app:
-     *   - SETCMD (config/query) to port 50000 for init + keep-alive
-     *   - 99 99 01 heartbeat to port 8030 every ~1 second
-     *   - 99 99 02 10 to port 50000 for video start
-     *   - SETCMD config every 200ms = keep-alive (prevents camera shutdown)
-     *   - Camera responds with RETCMD + video stream from port 8030
-     */
-    private int cmdId = 0x04D3; // Incrementing command ID
-
-    private byte[] makeSetcmdConfig(int id) {
-        byte[] pkt = new byte[18];
-        System.arraycopy("SETCMD".getBytes(), 0, pkt, 0, 6);
-        pkt[6] = (byte)(id & 0xFF);
-        pkt[7] = (byte)((id >> 8) & 0xFF);
-        pkt[10] = (byte)0x90;
-        pkt[12] = 0x04;
-        return pkt;
+    private void stopStream() {
+        running = false;
+        if (recording) toggleRecording();
+        DatagramSocket s = controlSocket;
+        controlSocket = null;
+        try { if (s != null && !s.isClosed()) s.close(); } catch (Exception ignored) {}
     }
 
-    private byte[] makeSetcmdQuery(int id) {
-        byte[] pkt = new byte[14];
-        System.arraycopy("SETCMD".getBytes(), 0, pkt, 0, 6);
-        pkt[6] = (byte)(id & 0xFF);
-        pkt[7] = (byte)((id >> 8) & 0xFF);
-        pkt[10] = 0x09;
-        return pkt;
+    // ── Protocol (SETCMD + heartbeat) ──
+
+    private byte[] mkConfig(int id) {
+        byte[] p = new byte[18];
+        System.arraycopy("SETCMD".getBytes(), 0, p, 0, 6);
+        p[6] = (byte)(id & 0xFF); p[7] = (byte)((id >> 8) & 0xFF);
+        p[10] = (byte)0x90; p[12] = 0x04;
+        return p;
     }
 
-    private byte[] makeHeartbeat() {
-        byte[] pkt = new byte[24];
-        pkt[0] = (byte)0x99;
-        pkt[1] = (byte)0x99;
-        pkt[2] = 0x01;
-        return pkt;
+    private byte[] mkQuery(int id) {
+        byte[] p = new byte[14];
+        System.arraycopy("SETCMD".getBytes(), 0, p, 0, 6);
+        p[6] = (byte)(id & 0xFF); p[7] = (byte)((id >> 8) & 0xFF);
+        p[10] = 0x09;
+        return p;
     }
 
-    private byte[] makeVideoStart(int id) {
-        byte[] pkt = new byte[24];
-        pkt[0] = (byte)0x99;
-        pkt[1] = (byte)0x99;
-        pkt[2] = 0x02;
-        pkt[3] = 0x10;
-        pkt[4] = (byte)(id & 0xFF);
-        pkt[5] = (byte)((id >> 8) & 0xFF);
-        return pkt;
+    private byte[] mkHeartbeat() {
+        byte[] p = new byte[24];
+        p[0] = (byte)0x99; p[1] = (byte)0x99; p[2] = 0x01;
+        return p;
     }
 
-    private void controlVideoLoop(String camIp) {
+    private byte[] mkVideoStart(int id) {
+        byte[] p = new byte[24];
+        p[0] = (byte)0x99; p[1] = (byte)0x99; p[2] = 0x02; p[3] = 0x10;
+        p[4] = (byte)(id & 0xFF); p[5] = (byte)((id >> 8) & 0xFF);
+        return p;
+    }
+
+    private void streamLoop() {
         DatagramSocket sock = null;
         try {
             sock = new DatagramSocket();
-            bindSocketToWifi(sock);
+            Network net = wifiNetwork;
+            if (net != null) net.bindSocket(sock);
             controlSocket = sock;
-            InetAddress camAddr = InetAddress.getByName(camIp);
-            log("Control socket opened on port " + sock.getLocalPort());
+            InetAddress cam = InetAddress.getByName(CAM_IP);
 
-            // Phase 1: Init sequence (SETCMD + heartbeat interleaved)
+            // Init
             cmdId = 0x04D3;
-            byte[] hb = makeHeartbeat();
-
-            byte[][] initSeq = {
-                makeSetcmdConfig(cmdId),      // to :50000
-                makeSetcmdQuery(cmdId + 1),   // to :50000
-                makeSetcmdQuery(cmdId + 1),   // repeated
-                makeSetcmdQuery(cmdId + 1),   // repeated
-                makeSetcmdConfig(cmdId + 2),
-                makeSetcmdQuery(cmdId + 3),
-                makeSetcmdQuery(cmdId + 3),
-                makeSetcmdQuery(cmdId + 3),
-                makeSetcmdConfig(cmdId + 4),
-                makeSetcmdQuery(cmdId + 5),
-                makeSetcmdConfig(cmdId + 6),
+            byte[] hb = mkHeartbeat();
+            byte[][] init = {
+                mkConfig(cmdId), mkQuery(cmdId+1), mkQuery(cmdId+1), mkQuery(cmdId+1),
+                mkConfig(cmdId+2), mkQuery(cmdId+3), mkQuery(cmdId+3), mkQuery(cmdId+3),
+                mkConfig(cmdId+4), mkQuery(cmdId+5), mkConfig(cmdId+6),
             };
-
-            for (byte[] cmd : initSeq) {
-                if (!running || sock.isClosed()) break;
-                sock.send(new DatagramPacket(cmd, cmd.length, camAddr, CONTROL_PORT));
-                sock.send(new DatagramPacket(hb, hb.length, camAddr, VIDEO_PORT));
-                sleep(50);
+            for (byte[] c : init) {
+                if (!running) return;
+                sock.send(new DatagramPacket(c, c.length, cam, CONTROL_PORT));
+                sock.send(new DatagramPacket(hb, hb.length, cam, VIDEO_PORT));
+                Thread.sleep(50);
             }
             cmdId += 7;
-            log("Init sequence sent");
 
-            // Phase 2: Video start
-            byte[] vs1 = makeVideoStart(cmdId); cmdId++;
-            sock.send(new DatagramPacket(vs1, vs1.length, camAddr, CONTROL_PORT));
-            byte[] q = makeSetcmdQuery(cmdId); cmdId++;
-            sock.send(new DatagramPacket(q, q.length, camAddr, CONTROL_PORT));
-            byte[] vs2 = makeVideoStart(cmdId); cmdId++;
-            sock.send(new DatagramPacket(vs2, vs2.length, camAddr, CONTROL_PORT));
-            log("Video start sent");
+            // Video start
+            sock.send(new DatagramPacket(mkVideoStart(cmdId++), 24, cam, CONTROL_PORT));
+            sock.send(new DatagramPacket(mkQuery(cmdId++), 14, cam, CONTROL_PORT));
+            sock.send(new DatagramPacket(mkVideoStart(cmdId++), 24, cam, CONTROL_PORT));
 
-            // Phase 3: Receive video + send SETCMD keep-alive every 200ms
-            sock.setSoTimeout(150); // Short timeout for fast polling
+            // Receive loop
+            sock.setSoTimeout(150);
             byte[] buf = new byte[65535];
             DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-            ByteArrayOutputStream frameBuffer = new ByteArrayOutputStream(128 * 1024);
-            int pktCount = 0;
-            int timeoutCount = 0;
-            boolean firstFrame = true;
-            long lastSetcmd = System.currentTimeMillis();
-            long lastHeartbeat = System.currentTimeMillis();
+            ByteArrayOutputStream frameBuf = new ByteArrayOutputStream(128 * 1024);
+            int pktCount = 0, timeoutCount = 0;
+            long lastCmd = System.currentTimeMillis(), lastHb = lastCmd;
 
             while (running && !sock.isClosed()) {
                 long now = System.currentTimeMillis();
-
-                // SETCMD keep-alive every 200ms (THIS keeps camera streaming)
-                if (now - lastSetcmd > 200) {
-                    byte[] ka = makeSetcmdConfig(cmdId++);
-                    sock.send(new DatagramPacket(ka, ka.length, camAddr, CONTROL_PORT));
-                    lastSetcmd = now;
+                if (now - lastCmd > 200) {
+                    sock.send(new DatagramPacket(mkConfig(cmdId++), 18, cam, CONTROL_PORT));
+                    lastCmd = now;
                 }
-
-                // Heartbeat every 1 second
-                if (now - lastHeartbeat > 1000) {
-                    sock.send(new DatagramPacket(hb, hb.length, camAddr, VIDEO_PORT));
-                    lastHeartbeat = now;
+                if (now - lastHb > 1000) {
+                    sock.send(new DatagramPacket(hb, 24, cam, VIDEO_PORT));
+                    lastHb = now;
                 }
 
                 try {
                     sock.receive(pkt);
-                    pktCount++;
-                    timeoutCount = 0;
-                    int len = pkt.getLength();
-                    int offset = pkt.getOffset();
-
+                    pktCount++; timeoutCount = 0;
+                    int len = pkt.getLength(), off = pkt.getOffset();
                     if (len < 24) continue;
-                    int magic = buf[offset] & 0xFF;
-                    int pktType = buf[offset + 1] & 0xFF;
 
-                    if (magic == 0x66) {
-                        if (pktType == 0x01) {
-                            if (frameBuffer.size() > 100) {
-                                byte[] jpg = frameBuffer.toByteArray();
-                                if (jpg[0] == (byte)0xFF && jpg[1] == (byte)0xD8) {
-                                    showFrame(jpg);
-                                }
+                    if ((buf[off] & 0xFF) == 0x66) {
+                        int type = buf[off + 1] & 0xFF;
+                        if (type == 0x01) {
+                            if (frameBuf.size() > 100) {
+                                deliverFrame(frameBuf.toByteArray());
                             }
-                            frameBuffer.reset();
-
-                            if (firstFrame) {
-                                int w = (buf[offset+8]&0xFF) | ((buf[offset+9]&0xFF)<<8);
-                                int h = (buf[offset+10]&0xFF) | ((buf[offset+11]&0xFF)<<8);
-                                log("★ Video: " + w + "x" + h);
-                                firstFrame = false;
-                            }
-                            frameBuffer.write(buf, offset + 24, len - 24);
-                        } else if (pktType == 0x03) {
-                            frameBuffer.write(buf, offset + 24, len - 24);
+                            frameBuf.reset();
+                            frameBuf.write(buf, off + 24, len - 24);
+                        } else if (type == 0x03) {
+                            frameBuf.write(buf, off + 24, len - 24);
                         }
                     }
-
-                    if (pktCount % 1000 == 0) {
-                        log("Packets: " + pktCount + " | Frames: " + frameCount.get());
-                    }
-
                 } catch (java.net.SocketTimeoutException e) {
-                    timeoutCount++;
-                    if (timeoutCount > 50) { // 50 * 150ms = 7.5s
-                        log("Camera stopped responding.");
-                        break;
-                    }
-                }
-            }
-
-        } catch (Exception e) {
-            if (running) log("Control/Video error: " + e.getMessage());
-        } finally {
-            closeSocket(sock);
-        }
-    }
-
-    /**
-     * Receives UDP video packets on port 8030 and reassembles JPEG frames.
-     * Handles both single-packet and multi-packet JPEG frames.
-     */
-    private void receiveVideoLoop() {
-        DatagramSocket sock = null;
-        try {
-            sock = new DatagramSocket(null);
-            sock.setReuseAddress(true);
-            sock.bind(new InetSocketAddress(VIDEO_PORT));
-            bindSocketToWifi(sock);
-            sock.setSoTimeout(5000);
-            videoSocket = sock;
-            log("✓ Listening on UDP :" + VIDEO_PORT);
-
-            byte[] buf = new byte[65535];
-            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-
-            ByteArrayOutputStream frameBuffer = new ByteArrayOutputStream(256 * 1024);
-            boolean inFrame = false;
-            int pktCount = 0;
-
-            while (running && !sock.isClosed()) {
-                try {
-                    sock.receive(pkt);
-                    pktCount++;
-                    byte[] data = pkt.getData();
-                    int offset = pkt.getOffset();
-                    int len = pkt.getLength();
-
-                    // Log first 10 packets with more hex for debugging
-                    if (pktCount <= 10) {
-                        log("PKT #" + pktCount + " from " + pkt.getAddress().getHostAddress()
-                                + ":" + pkt.getPort() + " len=" + len
-                                + " head=" + hex(data, offset, Math.min(len, 32)));
-                    }
-
-                    // Strategy 0: Handle 55 AA protocol framing
-                    // Camera may wrap JPEG in: [55 AA] [header bytes] [FF D8 ... FF D9]
-                    int dataOffset = offset;
-                    int dataLen = len;
-                    if (len > 2 && (data[offset] & 0xFF) == 0x55 && (data[offset + 1] & 0xFF) == 0xAA) {
-                        // Skip 55 AA header - try to find FF D8 after it
-                        for (int i = offset + 2; i < offset + Math.min(len, 20) - 1; i++) {
-                            if ((data[i] & 0xFF) == 0xFF && (data[i + 1] & 0xFF) == 0xD8) {
-                                dataOffset = i;
-                                dataLen = len - (i - offset);
-                                if (pktCount <= 10) log("  → 55 AA header stripped, JPEG at offset " + (i - offset));
-                                break;
-                            }
-                        }
-                    }
-                    // Also check AA 55 reversed
-                    if (dataOffset == offset && len > 2
-                            && (data[offset] & 0xFF) == 0xAA && (data[offset + 1] & 0xFF) == 0x55) {
-                        for (int i = offset + 2; i < offset + Math.min(len, 20) - 1; i++) {
-                            if ((data[i] & 0xFF) == 0xFF && (data[i + 1] & 0xFF) == 0xD8) {
-                                dataOffset = i;
-                                dataLen = len - (i - offset);
-                                if (pktCount <= 10) log("  → AA 55 header stripped, JPEG at offset " + (i - offset));
-                                break;
-                            }
-                        }
-                    }
-
-                    // Strategy 1: Check if packet (after header strip) is a complete JPEG
-                    if (dataLen > 4 && (data[dataOffset] & 0xFF) == 0xFF && (data[dataOffset + 1] & 0xFF) == 0xD8) {
-                        // Starts with JPEG SOI - check for EOI at end
-                        if ((data[dataOffset + dataLen - 2] & 0xFF) == 0xFF && (data[dataOffset + dataLen - 1] & 0xFF) == 0xD9) {
-                            // Complete JPEG in one packet!
-                            byte[] jpg = new byte[dataLen];
-                            System.arraycopy(data, dataOffset, jpg, 0, dataLen);
-                            showFrame(jpg);
-                            inFrame = false;
-                            frameBuffer.reset();
-                            continue;
-                        }
-
-                        // JPEG start but no end yet - begin accumulating
-                        inFrame = true;
-                        frameBuffer.reset();
-                        frameBuffer.write(data, dataOffset, dataLen);
-                        continue;
-                    }
-
-                    // Strategy 2: Multi-packet JPEG assembly
-                    if (inFrame) {
-                        frameBuffer.write(data, offset, len);
-
-                        // Check if this packet contains JPEG EOI
-                        for (int i = offset; i < offset + len - 1; i++) {
-                            if ((data[i] & 0xFF) == 0xFF && (data[i + 1] & 0xFF) == 0xD9) {
-                                // Found end of JPEG
-                                byte[] jpg = frameBuffer.toByteArray();
-                                showFrame(jpg);
-                                inFrame = false;
-                                frameBuffer.reset();
-                                break;
-                            }
-                        }
-
-                        // Safety: if buffer too large, reset
-                        if (frameBuffer.size() > 2 * 1024 * 1024) {
-                            inFrame = false;
-                            frameBuffer.reset();
-                        }
-                        continue;
-                    }
-
-                    // Strategy 3: Scan packet for JPEG start marker anywhere
-                    for (int i = offset; i < offset + len - 1; i++) {
-                        if ((data[i] & 0xFF) == 0xFF && (data[i + 1] & 0xFF) == 0xD8) {
-                            inFrame = true;
-                            frameBuffer.reset();
-                            frameBuffer.write(data, i, len - (i - offset));
-
-                            // Check if also contains end
-                            for (int j = i + 2; j < offset + len - 1; j++) {
-                                if ((data[j] & 0xFF) == 0xFF && (data[j + 1] & 0xFF) == 0xD9) {
-                                    byte[] jpg = frameBuffer.toByteArray();
-                                    int endPos = (j - i) + 2;
-                                    if (endPos <= jpg.length) {
-                                        byte[] trimmed = new byte[endPos];
-                                        System.arraycopy(jpg, 0, trimmed, 0, endPos);
-                                        showFrame(trimmed);
-                                    }
-                                    inFrame = false;
-                                    frameBuffer.reset();
-                                    break;
-                                }
-                            }
-                            break;
-                        }
-                    }
-
-                    // Log periodic stats
-                    if (pktCount % 500 == 0) {
-                        log("Packets: " + pktCount + " | Frames: " + frameCount.get());
-                    }
-
-                } catch (java.net.SocketTimeoutException e) {
-                    log("⏳ No data on UDP:" + VIDEO_PORT + " (5s timeout)");
+                    if (++timeoutCount > 50) break;
                 }
             }
         } catch (Exception e) {
-            if (running) log("Video error: " + e.getMessage());
+            final String msg = e.getMessage();
+            handler.post(() -> setStatus("⚠ " + msg, 0xFFFF6600));
         } finally {
-            closeSocket(sock);
+            try { if (sock != null && !sock.isClosed()) sock.close(); } catch (Exception ignored) {}
+            running = false;
+            handler.post(() -> setStatus("⏹ Disconnected", 0xFFFF6600));
         }
     }
 
-    /**
-     * Decode and display a JPEG frame.
-     */
-    private void showFrame(byte[] jpg) {
+    // ── Frame delivery ──
+
+    private void deliverFrame(byte[] jpg) {
+        int fc = frameCount.incrementAndGet();
+        if (firstFrameTime == 0) firstFrameTime = System.currentTimeMillis();
+
         Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
-        if (bmp != null) {
-            int fc = frameCount.incrementAndGet();
-            if (firstFrameTime == 0) firstFrameTime = System.currentTimeMillis();
+        if (bmp == null) return;
 
-            runOnUiThread(() -> {
-                imageView.setImageBitmap(bmp);
-                long elapsed = System.currentTimeMillis() - firstFrameTime;
-                float fps = elapsed > 0 ? (fc * 1000f / elapsed) : 0;
-                fpsView.setText(String.format("Frames: %d | FPS: %.1f | %dx%d | %dKB",
-                        fc, fps, bmp.getWidth(), bmp.getHeight(), jpg.length / 1024));
-            });
+        latestFrame = jpg;
 
-            if (fc <= 3) {
-                log("★ Frame #" + fc + " " + jpg.length + "B " + bmp.getWidth() + "x" + bmp.getHeight());
-            }
+        // Save frame if recording
+        if (recording && recordDir != null) {
+            recordedFrames++;
+            try {
+                File f = new File(recordDir, String.format("frame_%06d.jpg", recordedFrames));
+                FileOutputStream fos = new FileOutputStream(f);
+                fos.write(jpg);
+                fos.close();
+            } catch (Exception ignored) {}
         }
+
+        // Update UI
+        final Bitmap finalBmp = bmp;
+        handler.post(() -> {
+            viewfinder.setImageBitmap(finalBmp);
+            long elapsed = System.currentTimeMillis() - firstFrameTime;
+            float fps = elapsed > 0 ? (fc * 1000f / elapsed) : 0;
+            fpsText.setText(String.format(Locale.US, "%.0f FPS  %dx%d", fps, finalBmp.getWidth(), finalBmp.getHeight()));
+        });
     }
 
-    // ── Raw UDP Dump (debug) ────────────────────────────────────────────
+    // ── Photo capture ──
 
-    private void rawUdpDump() {
-        stopAll();
-        running = true;
-        final String camIp = ipEdit.getText().toString().trim();
-        log("── Raw UDP dump on port " + VIDEO_PORT + " ──");
-        log("Showing first 20 packets with hex data...");
+    private void capturePhoto() {
+        byte[] frame = latestFrame;
+        if (frame == null) { toast("No frame available"); return; }
+
+        // Flash animation
+        viewfinder.setColorFilter(0x88FFFFFF);
+        handler.postDelayed(() -> viewfinder.clearColorFilter(), 150);
 
         io.execute(() -> {
-            DatagramSocket ds = null;
             try {
-                ds = new DatagramSocket(null);
-                ds.setReuseAddress(true);
-                ds.bind(new InetSocketAddress(VIDEO_PORT));
-                bindSocketToWifi(ds);
-                ds.setSoTimeout(8000);
-                videoSocket = ds;
+                String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                String name = "DCAM_" + ts + ".jpg";
 
-                // Send 55 AA start command to trigger camera
-                try {
-                    InetAddress addr = InetAddress.getByName(camIp);
-                    byte[] trigger = {0x55, (byte)0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-                    ds.send(new DatagramPacket(trigger, trigger.length, addr, CONTROL_PORT));
-                    ds.send(new DatagramPacket(trigger, trigger.length, addr, VIDEO_PORT));
-                    log("Sent 55 AA trigger to " + camIp);
-                } catch (Exception e) {
-                    log("Trigger error: " + e.getMessage());
-                }
-
-                byte[] buf = new byte[65535];
-                DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-
-                for (int i = 0; i < 20 && running && !ds.isClosed(); i++) {
-                    try {
-                        ds.receive(pkt);
-                        int len = pkt.getLength();
-                        int off = pkt.getOffset();
-                        log(String.format("PKT[%d] from %s:%d len=%d",
-                                i, pkt.getAddress().getHostAddress(), pkt.getPort(), len));
-                        // Show first 64 bytes hex
-                        log("  " + hex(buf, off, Math.min(len, 64)));
-                        // Check for JPEG markers
-                        if (len > 2 && (buf[off] & 0xFF) == 0xFF && (buf[off+1] & 0xFF) == 0xD8) {
-                            log("  ↑ JPEG SOI (Start Of Image) detected!");
-                        }
-                    } catch (java.net.SocketTimeoutException e) {
-                        log("  (timeout - no packet received for 8s)");
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                    cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                    cv.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/DeepCAM");
+                    Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                    if (uri != null) {
+                        OutputStream os = getContentResolver().openOutputStream(uri);
+                        if (os != null) { os.write(frame); os.close(); }
                     }
+                } else {
+                    File dir = new File(Environment.getExternalStoragePublicDirectory(
+                            Environment.DIRECTORY_DCIM), "DeepCAM");
+                    dir.mkdirs();
+                    FileOutputStream fos = new FileOutputStream(new File(dir, name));
+                    fos.write(frame);
+                    fos.close();
                 }
-
-                log("── Raw dump complete ──");
+                handler.post(() -> toast("📸 Photo saved"));
             } catch (Exception e) {
-                log("Dump error: " + e.getMessage());
-            } finally {
-                closeSocket(ds);
+                handler.post(() -> toast("Save failed: " + e.getMessage()));
             }
         });
     }
 
-    // ── Helpers ──────────────────────────────────────────────────────────
+    // ── Video recording (JPEG sequence) ──
 
-    private String hex(byte[] data, int offset, int len) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = offset; i < offset + len && i < data.length; i++) {
-            sb.append(String.format("%02X ", data[i] & 0xFF));
+    private void toggleRecording() {
+        if (!recording) {
+            // Start recording
+            String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+            recordDir = new File(getExternalFilesDir(null), "VID_" + ts);
+            recordDir.mkdirs();
+            recordedFrames = 0;
+            recordStartTime = System.currentTimeMillis();
+            recording = true;
+
+            recordTimer.setVisibility(View.VISIBLE);
+            // Change capture button to red
+            GradientDrawable red = new GradientDrawable();
+            red.setShape(GradientDrawable.OVAL);
+            red.setColor(0xFFFF3333);
+            captureBtn.setBackground(red);
+
+            // Animate record dot
+            handler.post(recordTimerUpdate);
+            toast("⏺ Recording started");
+        } else {
+            // Stop recording
+            recording = false;
+            recordTimer.setVisibility(View.GONE);
+
+            GradientDrawable white = new GradientDrawable();
+            white.setShape(GradientDrawable.OVAL);
+            white.setColor(Color.WHITE);
+            captureBtn.setBackground(white);
+
+            final int frames = recordedFrames;
+            final File dir = recordDir;
+            toast("⏹ Recorded " + frames + " frames → " + (dir != null ? dir.getName() : ""));
         }
-        return sb.toString().trim();
     }
 
-    private void log(String msg) {
-        runOnUiThread(() -> {
-            logView.append(msg + "\n");
-            final int scrollAmt = logView.getLayout() == null ? 0 :
-                    logView.getLayout().getLineTop(logView.getLineCount()) - logView.getHeight();
-            if (scrollAmt > 0) logView.scrollTo(0, scrollAmt);
-        });
+    private final Runnable recordTimerUpdate = new Runnable() {
+        @Override public void run() {
+            if (!recording) return;
+            long elapsed = (System.currentTimeMillis() - recordStartTime) / 1000;
+            long min = elapsed / 60, sec = elapsed % 60;
+            recordTimer.setText(String.format(Locale.US, "● REC %02d:%02d", min, sec));
+            handler.postDelayed(this, 500);
+        }
+    };
+
+    // ── BT Shutter (KeyEvent) ──
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_CAMERA) {
+            if (event.getRepeatCount() == 0) {
+                capturePhoto();
+            }
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.getRepeatCount() == 0) {
+                toggleRecording();
+            }
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
-    private void sleep(long ms) {
-        try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
+    // ── Helpers ──
+
+    private void setStatus(String text, int color) {
+        if (statusText != null) {
+            statusText.setText(text);
+            statusText.setTextColor(color);
+        }
+    }
+
+    private void toast(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemUI();
+        if (!running) handler.postDelayed(autoConnectCheck, 1000);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        handler.removeCallbacks(autoConnectCheck);
     }
 
     @Override
     protected void onDestroy() {
         running = false;
-        closeSocket(videoSocket);
-        closeSocket(controlSocket);
+        recording = false;
+        handler.removeCallbacksAndMessages(null);
+        DatagramSocket s = controlSocket;
+        controlSocket = null;
+        try { if (s != null && !s.isClosed()) s.close(); } catch (Exception ignored) {}
         io.shutdownNow();
         super.onDestroy();
     }

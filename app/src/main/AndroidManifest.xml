@@ -10,14 +10,19 @@
     <!-- Needed to read SSID/BSSID on modern Android -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
-    <!-- Android 13+ Wi-Fi scan/connect related permission.
-         The app still uses a Settings panel for connection to avoid hidden/system APIs. -->
+    <!-- Android 13+ Wi-Fi scan/connect related permission. -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
 
+    <!-- Storage for saving photos/videos -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
     <application
         android:allowBackup="true"
-        android:label="DeepCAM TM"
+        android:label="DeepCAM"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true"
         android:resizeableActivity="true">
@@ -25,7 +30,9 @@
         <activity
             android:name=".MainActivity"
             android:screenOrientation="portrait"
-            android:exported="true">
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/AppTheme.Fullscreen">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

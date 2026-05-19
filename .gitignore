@@ -1,23 +1,17 @@
-# Android
 *.iml
-.gradle/
+.gradle
 /local.properties
-/.idea/
-.DS_Store
-/build/
+/.idea
+/build
+/app/build
 /captures
-.externalNativeBuild/
-.cxx/
+.externalNativeBuild
+.cxx
 *.apk
 *.ap_
-*.aab
-
-# App build outputs
-app/build/
-
-# Frames / test data
-frames/
-frames_v2/
-*.pcapng
-*.pcap
-*.csv
+*.dex
+*.class
+gen/
+bin/
+out/
+.DS_Store
